@@ -21,6 +21,12 @@ class ModelConfig:
     halt_max_steps: int = 8  # maximum supervision steps
     halt_exploration_prob: float = 0.2  # exploratory q probability
     halt_follow_q: bool = True  # follow q (True) or max steps (False)
+    moe_enabled: bool = False
+    moe_num_experts: int = 4
+    moe_aux_weight: float = 0.01
+    pondernet_enabled: bool = False
+    pondernet_alpha: float = 0.5
+    pondernet_beta: float = 0.01
 
 
 class SwiGLU(nn.Module):
@@ -58,16 +64,28 @@ class Attention(nn.Module):
 
 
 class Block(nn.Module):
-    def __init__(self, dim: int, heads: int):
+    def __init__(self, dim: int, heads: int, moe_enabled: bool, moe_num_experts: int):
         super().__init__()
         self.n1 = nn.RMSNorm(dim)
         self.attn = Attention(dim, heads)
         self.n2 = nn.RMSNorm(dim)
-        self.ff = SwiGLU(dim, int(8 / 3.0 * dim))
+        self.moe_enabled = moe_enabled
+        self.ff = (
+            MoEFeedForward(dim, int(8 / 3.0 * dim), moe_num_experts)
+            if moe_enabled
+            else SwiGLU(dim, int(8 / 3.0 * dim))
+        )
+        self.moe_aux_loss = mx.array(0.0)
 
     def __call__(self, x: mx.array) -> mx.array:
         x = self.n1(x + self.attn(x))
-        x = self.n2(x + self.ff(x))
+        if self.moe_enabled:
+            ff_out, aux_loss = self.ff(x)
+            self.moe_aux_loss = aux_loss
+            x = self.n2(x + ff_out)
+        else:
+            x = self.n2(x + self.ff(x))
+            self.moe_aux_loss = mx.array(0.0)
         return x
 
 
@@ -102,7 +120,12 @@ class OutputHead(nn.Module):
         self.out = nn.Linear(dim, n_outputs)
 
     def __call__(self, x: mx.array) -> mx.array:
-        x = mx.mean(x, axis=1) if self.pool == "mean" else x[:, 0]
+        if self.pool == "mean":
+            x = mx.mean(x, axis=1)
+        elif self.pool == "cls":
+            x = x[:, 0]
+        elif self.pool == "none":
+            return self.out(x)
         return self.out(x)
 
 
@@ -117,20 +140,48 @@ class QHead(nn.Module):
         return self.out(x)
 
 
+class MoEFeedForward(nn.Module):
+    def __init__(self, dim: int, mlp_dim: int, num_experts: int):
+        super().__init__()
+        self.router = nn.Linear(dim, num_experts, bias=False)
+        self.experts = nn.Sequential(*[SwiGLU(dim, mlp_dim) for _ in range(num_experts)])
+
+    def __call__(self, x: mx.array):
+        router_logits = self.router(x)
+        weights = mx.softmax(router_logits, axis=-1)
+        expert_outs = [expert(x) for expert in self.experts.layers]
+        stacked = mx.stack(expert_outs, axis=-2)
+        out = mx.sum(stacked * weights[..., None], axis=-2)
+        mean = mx.mean(weights, axis=(0, 1))
+        uniform = mx.ones_like(mean) / mean.shape[0]
+        aux_loss = mx.mean((mean - uniform) ** 2)
+        return out, aux_loss
+
+
 class Model(Base):
     def __init__(
         self,
         config: ModelConfig,
     ):
         super().__init__()
-        assert config.pool in {"cls", "mean"}, "pool must be either 'cls' or 'mean'"
+        assert config.pool in {"cls", "mean", "none"}, (
+            "pool must be either 'cls', 'mean', or 'none'"
+        )
         self.config = config
 
         self.embed = PatchEmbedding(
             config.in_channels, config.patch_size, config.dim, config.pool
         )
         self.blocks = nn.Sequential(
-            *[Block(config.dim, config.heads) for _ in range(config.depth)]
+            *[
+                Block(
+                    config.dim,
+                    config.heads,
+                    moe_enabled=config.moe_enabled,
+                    moe_num_experts=config.moe_num_experts,
+                )
+                for _ in range(config.depth)
+            ]
         )
         self.out_head = OutputHead(config.dim, config.n_outputs, config.pool)
         self.q_head = QHead(config.dim)
@@ -147,6 +198,7 @@ class Model(Base):
             ),
             steps=mx.zeros((b,), dtype=mx.int32),
             halted=mx.ones((b,), dtype=mx.bool_),
+            ponder_survival=mx.ones((b,), dtype=mx.float32),
             current_data={k: mx.zeros_like(v) for k, v in batch.items()},
         )
 
@@ -157,27 +209,42 @@ class Model(Base):
             z=mx.where(mask, self._z_init, carry["z"]),
         )
 
-    def latent_recursion(self, carry: dict, x: mx.array) -> dict:
+    def _collect_moe_aux_loss(self):
+        if not self.config.moe_enabled:
+            return mx.array(0.0)
+        aux = mx.array(0.0)
+        for block in self.blocks.layers:
+            aux = aux + block.moe_aux_loss
+        return aux
+
+    def latent_recursion(self, carry: dict, x: mx.array):
         # NOTE: (b 1 d) only at first step
         y, z = carry["y"], carry["z"]
+        moe_aux = mx.array(0.0)
         for _ in range(self.config.n):
             z = self.blocks(z + y + x)
+            moe_aux = moe_aux + self._collect_moe_aux_loss()
         y = self.blocks(y + z)
+        moe_aux = moe_aux + self._collect_moe_aux_loss()
         carry["y"], carry["z"] = y, z
-        return carry
+        return carry, moe_aux
 
     def deep_recursion(self, carry: dict, batch: Dict[str, mx.array]):
         x = self.embed(batch["image"])  # b n d
+        moe_aux_total = mx.array(0.0)
         for _ in range(self.config.T):
-            carry = self.latent_recursion(carry, x)
+            carry, moe_aux = self.latent_recursion(carry, x)
+            moe_aux_total = moe_aux_total + moe_aux
         carry["y"] = mx.stop_gradient(carry["y"])
         carry["z"] = mx.stop_gradient(carry["z"])
 
-        carry = self.latent_recursion(carry, x)
+        carry, moe_aux = self.latent_recursion(carry, x)
+        moe_aux_total = moe_aux_total + moe_aux
 
         outputs = {
             "logits": self.out_head(carry["y"][:, 1:]),
             "q_halt_logits": self.q_head(carry["y"][:, 0]).reshape(-1),
+            "moe_aux_loss": moe_aux_total,
         }
         carry["y"] = mx.stop_gradient(carry["y"])
         carry["z"] = mx.stop_gradient(carry["z"])
@@ -187,6 +254,9 @@ class Model(Base):
     def __call__(self, carry: dict, batch: Dict[str, mx.array]):
         new_inner_carry = self.reset_inner_carry(carry["halted"], carry["inner_carry"])
         new_steps = mx.where(carry["halted"], 0, carry["steps"])
+        new_ponder_survival = mx.where(
+            carry["halted"], mx.ones_like(carry["ponder_survival"]), carry["ponder_survival"]
+        )
         new_current_data = {
             k: mx.where(
                 carry["halted"].reshape((-1,) + (1,) * (batch[k].ndim - 1)),
@@ -204,30 +274,42 @@ class Model(Base):
         is_last_step = new_steps >= self.config.halt_max_steps
         halted = is_last_step
 
-        # Adaptive Computational Time (ACT)
-        if (self.config.halt_max_steps > 1) and (
-            self.training or self.config.halt_follow_q
-        ):
-            halted = halted | (outputs["q_halt_logits"] > 0)
-
-        if (
-            self.training
-            and (self.config.halt_max_steps > 1)
-            and (self.config.halt_exploration_prob > 0)
-        ):  # Exploration
-            min_halt_steps = (
-                mx.random.uniform(shape=outputs["q_halt_logits"].shape)
-                < self.config.halt_exploration_prob
-            ) * mx.random.randint(
-                low=2, high=self.config.halt_max_steps + 1, shape=new_steps.shape
+        if self.config.pondernet_enabled:
+            ponder_lambda = mx.sigmoid(outputs["q_halt_logits"])
+            ponder_q = mx.where(is_last_step, new_ponder_survival, new_ponder_survival * ponder_lambda)
+            new_ponder_survival = mx.where(
+                is_last_step, mx.zeros_like(new_ponder_survival), new_ponder_survival * (1 - ponder_lambda)
             )
-            halted = halted & (new_steps >= min_halt_steps)
+            outputs["ponder_lambda"] = ponder_lambda
+            outputs["ponder_q"] = ponder_q
+            outputs["ponder_survival"] = new_ponder_survival
+            halted = is_last_step
+        else:
+            # Adaptive Computational Time (ACT)
+            if (self.config.halt_max_steps > 1) and (
+                self.training or self.config.halt_follow_q
+            ):
+                halted = halted | (outputs["q_halt_logits"] > 0)
+
+            if (
+                self.training
+                and (self.config.halt_max_steps > 1)
+                and (self.config.halt_exploration_prob > 0)
+            ):  # Exploration
+                min_halt_steps = (
+                    mx.random.uniform(shape=outputs["q_halt_logits"].shape)
+                    < self.config.halt_exploration_prob
+                ) * mx.random.randint(
+                    low=2, high=self.config.halt_max_steps + 1, shape=new_steps.shape
+                )
+                halted = halted & (new_steps >= min_halt_steps)
 
         return (
             dict(
                 inner_carry=new_inner_carry,
                 steps=new_steps,
                 halted=halted,
+                ponder_survival=new_ponder_survival,
                 current_data=new_current_data,
             ),
             outputs,
